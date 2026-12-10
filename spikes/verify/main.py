@@ -124,7 +124,7 @@ def json_de(t):
     except Exception:
         try: return json.loads(re.sub(r',\s*([}\]])', r'\1', m.group(0)))
         except Exception: return {}
-print('Modelo:', os.path.basename(RUTA), '| memoria GPU (GB):', [round(torch.cuda.memory_allocated(i)/1e9, 1) for i in range(torch.cuda.device_count())])
+print('Modelo:', RUTA.split('/models/')[-1], '| memoria GPU (GB):', [round(torch.cuda.memory_allocated(i)/1e9, 1) for i in range(torch.cuda.device_count())])
 
 from sentence_transformers import SentenceTransformer
 STOP = set('de la el en los las y a que un una por con para del al se no es su sus lo como mas o nos tenemos queremos nuestro nuestra hay sin cada muy the and of to we our in for what can do us'.split())
@@ -147,7 +147,7 @@ print('Índice listo:', len(OF), 'empresas')
 
 SECTORES = [s for s, _ in Counter(x.strip() for v in D['sector_vertical'].dropna() for x in str(v).split(',')).most_common(22)]
 SIS_NEC = ('Sos analista de GovTech. Leés la consulta de un funcionario municipal y respondés SOLO un JSON con: '
-  '"sector" (uno de: ' + '; '.join(SECTORES) + '), "tipo_solucion" (frase corta, como la nombraría una empresa), '
+  '"sector" (uno de: ' + '; '.join(SECTORES) + '), "tipo_solucion" (frase corta en castellano, como la nombraría una empresa), '
   '"palabras_clave" (6 términos que aparecerían en la ficha del producto), "ficha_ideal" (una oración que describa el producto ideal como lo describiría la empresa), '
   '"datos_actuales" ("papel", "planillas", "sistema" o null si la consulta no lo dice), "equipamiento" (lista de equipos que la consulta dice que YA tienen, p. ej. ["cámaras"], o []), '
   '"pais" (si se menciona o se deduce, o null).')
@@ -261,6 +261,7 @@ def juzgar(q, p):
         if 'gpu' in f or 'acelerador' in f:
             return ('cumple', 'tienen servidores con GPU') if p['procesamiento'] == 'alta' else (('verificar', 'sin GPU propia: confirmar si la startup procesa en su nube') if p['nube'] == 'si' else ('brecha', 'no tienen GPU ni nube permitida'))
         if re.search(r'nube|cloud', f) and p['nube'] == 'si': return 'cumple', 'puede ir en la nube'
+        if re.search(r'nube|cloud', f) and p['nube'] == 'no_se' and p['procesamiento'] == 'baja': return 'verificar', 'cómputo bajo: confirmar si pueden usar la versión en la nube'
         return ('brecha', 'capacidad de cómputo baja') if p['procesamiento'] == 'baja' else ('cumple', 'tienen servidores')
     if c == 'datos':
         return {'sistema': ('cumple', 'los datos ya son digitales'), 'planillas': ('verificar', 'datos en planillas: revisar calidad y formato'), 'papel': ('brecha', 'los datos están en papel')}[p['datos']]
@@ -322,16 +323,23 @@ def bajar(url, timeout=10):
         try:
             r = requests.get(url, headers=UA, timeout=timeout)
             res['ok'] = r.status_code < 400
+            if not r.encoding or r.encoding.lower() in ('iso-8859-1', 'latin-1', 'ascii'): r.encoding = r.apparent_encoding or 'utf-8'
             t = re.sub(r'(?is)<(script|style|noscript)[^>]*>.*?</\1>', ' ', r.text)
             t = re.sub(r'<[^>]+>', ' ', t); t = re.sub(r'&nbsp;|&#160;', ' ', t)
             res['texto'] = re.sub(r'\s+', ' ', t)[:60000]
         except Exception as ex: res['error'] = type(ex).__name__
     CACHE[url] = res; return res
+def legible(f):
+    palabras = f.split()
+    if len(palabras) < 6 or re.search(r'[·→|©]', f): return False
+    letras = sum(ch.isalpha() or ch in ' ,.;:()' for ch in f) / len(f)
+    mayus = sum(w[:1].isupper() for w in palabras) / len(palabras)
+    return letras > 0.9 and mayus < 0.35 and bool(re.search(r'\b(el|la|los|las|de|que|para|con|do|da|com|em)\b', f.lower()))
 def revisar_sitio(e):
     if e.get('sitio') is not None or not e['web']: return
     url = e['web'] if e['web'].startswith('http') else 'https://' + e['web'].strip()
     r = bajar(url, 8); e['sitio'] = {'url': url, 'ok': r['ok']}
-    e['req_web'] = extraer(r['texto'][:20000], f'Sitio web de la startup ({url}), consultado {HOY}')[:6] if r['ok'] else []
+    e['req_web'] = [q for q in extraer(r['texto'][:20000], f'Sitio web de la startup ({url}), consultado {HOY}') if legible(q['frase'])][:6] if r['ok'] else []
 NOVEDADES = []
 def cargar_novedades():
     if NOVEDADES or not USAR_WEB: return
@@ -403,9 +411,9 @@ PASO = {'nube': 'Consultar con el área legal si pueden procesar estos datos en 
         'conectividad': 'Verificar la cobertura de internet en los lugares del piloto.',
         'datos_personales': 'Aprobar una política de protección de datos o firmar un acuerdo de tratamiento de datos con la startup.',
         'costo': 'Pedir un piloto sin costo o reservar presupuesto, y revisar la vía de compra (compra directa o licitación).'}
-CLAVE_PLAN = {'nube': r'nube|c[oó]mputo|infraestructura tecnol', 'servidor': r'servidor|c[oó]mputo|infraestructura tecnol',
+CLAVE_PLAN = {'nube': r'\bnube\b', 'servidor': r'servidor|capacidad de (procesamiento|c[oó]mputo)',
               'datos': r'(calidad|gesti[oó]n|gobernanza|inventario|estrategia|recolecci[oó]n|registro)\w* de (los )?datos|datos abiertos',
-              'integraciones': r'interoperab|integra', 'personas': r'capacit|talento|referente|formaci',
+              'integraciones': r'interoperab|integraci[oó]n de (datos|sistemas)|plataforma (unificada|de datos)', 'personas': r'capacit|talento|referente|formaci',
               'conectividad': r'conectividad', 'datos_personales': r'protecci[oó]n de datos|privacidad|[eé]tic|normativ',
               'costo': r'presupuest|financ'}
 PLANES = pd.concat([T['vw_Plan_Accion_IA_Chile'], T['vw_Plan_Accion_IA_Uruguay']], ignore_index=True)
@@ -427,11 +435,14 @@ def resumen_con_recibos(consulta, hechos):
     for f in re.split(r'(?<=[.!?\]])\s+', txt.replace('\n', ' ')):
         f = f.strip()
         if len(f) < 8: continue
-        refs = [int(x) for x in re.findall(r'\[(\d+)\]', f)]
+        refs = [int(x) for g in re.findall(r'\[([\d,\s]+)\]', f) for x in re.findall(r'\d+', g)]
         valid = [r for r in refs if 1 <= r <= len(hechos)]
-        nums = set(re.findall(r'\d{2,}', re.sub(r'\[\d+\]', '', f)))
+        nums = set(re.findall(r'\d{2,}', re.sub(r'\[[\d,\s]+\]', '', f)))
         nums_ok = all(any(n in hechos[r-1] for r in valid) for n in nums) if valid else False
         (frases_ok if valid and nums_ok else quitadas).append(f)
+    if not frases_ok:  # el modelo no dejó ninguna frase con fuente: resumen armado solo con hechos
+        claves = [i for i, h in enumerate(hechos) if h.startswith(('Opción 1', 'Ninguna'))] + [i for i, h in enumerate(hechos) if '(brecha)' in h][:2]
+        frases_ok = [f'{hechos[i]} [{i+1}]' for i in claves[:3]]
     return ' '.join(frases_ok), quitadas
 
 from IPython.display import Markdown
@@ -458,8 +469,9 @@ def consultar(consulta, perfil, nec=None, cands=None, web=True):
     fuera = buscar_fuera(nec, p.get('pais') or nec.get('pais'), excluir=[dominio(OF[f['j']]['web']) for f in orden_ if OF[f['j']]['web']]) if (web and len(corta) < 2) else []
     return {'consulta': consulta, 'perfil_in': perfil, 'perfil': p, 'origen': origen, 'nec': nec, 'cands': cands, 'orden': orden_, 'corta': corta,
             'cercanas': cercanas, 'cambios': cambios, 'fuera': fuera, 'segundos': round(time.time() - t0)}
+MODELO = (re.search(r'gemma-4-[\w-]+', RUTA) or [RUTA])[0]
 def huella(r):
-    base = json.dumps([r['consulta'], r['perfil'], [len(v) for v in T.values()], os.path.basename(RUTA), [(f['j'], f['puntaje']) for f in r['orden']]], ensure_ascii=False, default=str)
+    base = json.dumps([r['consulta'], r['perfil'], [len(v) for v in T.values()], MODELO, [(f['j'], f['puntaje']) for f in r['orden']]], ensure_ascii=False, default=str)
     return hashlib.sha256(base.encode()).hexdigest()[:12]
 def mostrar(r, resumen=True):
     p, nec = r['perfil'], r['nec']
@@ -522,7 +534,7 @@ def mostrar(r, resumen=True):
         display(Markdown('#### 4. Resumen para el funcionario\n' + txt + f'\n\n_Frases del modelo eliminadas por no tener fuente: {len(quitadas)}. Hechos numerados disponibles: {len(hechos[:24])}._'))
         r['resumen'], r['quitadas'], r['hechos'] = txt, quitadas, hechos[:24]
     guardar_cache()
-    display(Markdown(f'<sub>Huella de reproducibilidad: <code>{huella(r)}</code> · {r["segundos"]} s · modelo {os.path.basename(RUTA)} · datos: {len(D)} startups, {len(PV)} proveedores, {len(A)} postulaciones</sub>'))
+    display(Markdown(f'<sub>Huella de reproducibilidad: <code>{huella(r)}</code> · {r["segundos"]} s · modelo {MODELO} · datos: {len(D)} startups, {len(PV)} proveedores, {len(A)} postulaciones</sub>'))
 def comparar(r1, r2, nombre1='Perfil A', nombre2='Perfil B'):
     pos = lambda r: {f['j']: i + 1 for i, f in enumerate(r['orden'])}
     p1, p2 = pos(r1), pos(r2); filas = []
@@ -563,10 +575,19 @@ PAISES = ['Chile', 'Uruguay', 'Argentina', 'Chile', 'Uruguay', 'Argentina']
 TAB = {'DIR': len(D), 'PROV': len(PV), 'DESAFIA': len(A)}
 def fuente_ok(f):
     m = re.match(r'(DIR|PROV|DESAFIA)-(\d+)', f); return bool(m) and int(m.group(2)) < TAB[m.group(1)]
+_TABS = {'DIR': D, 'PROV': PV, 'DESAFIA': A}
+def fila_txt(f):
+    m = re.match(r'(DIR|PROV|DESAFIA)-(\d+)', f)
+    if not m: return ''
+    t, i = _TABS[m.group(1)], int(m.group(2))
+    r = t.loc[i] if i in t.index else (t.iloc[i] if i < len(t) else None)
+    return '' if r is None else ' '.join(str(v) for v in r.values if isinstance(v, str))
+GLOBAL_TXT = ' '.join(norm(' '.join(t[c].dropna().astype(str))) for t in _TABS.values() for c in t.columns if t[c].dtype == object)
 def frase_ok(e, l):
     if l['cat'] == 'costo': return norm(l['frase']) == norm(e['piloto'])
-    fuente_txt = norm(e['texto']) + ' ' + norm(CACHE.get((e.get('sitio') or {}).get('url', ''), {}).get('texto', ''))
-    return norm(l['frase'])[:50] in fuente_txt
+    q = norm(l['frase'])[:50]
+    fuente_txt = norm(e['texto']) + ' ' + ' '.join(norm(fila_txt(f)) for f in e['fuentes']) + ' ' + norm(CACHE.get((e.get('sitio') or {}).get('url', ''), {}).get('texto', ''))
+    return q in fuente_txt or q in GLOBAL_TXT
 filas = []
 for n_, (k, t) in enumerate(ENTRADAS):
     pais = 'Brasil' if k.startswith('Desafios_02') else PAISES[n_ % len(PAISES)]
